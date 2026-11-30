@@ -3,29 +3,31 @@
 //! This module provides async versions of the core I/O operations for better
 //! performance with large fingerprint databases and concurrent processing.
 
-#![cfg(feature = "async")]
-
 use crate::error::{RecogError, RecogResult};
 use crate::fingerprint::{Example, Fingerprint, FingerprintDatabase};
 use crate::params::Param;
-use base64::{decode, encode};
-use serde::{Deserialize, Serialize};
+use base64::{engine::general_purpose, Engine as _};
+use serde::Deserialize;
 use std::path::Path;
 use tokio::{fs, task};
 
 /// Async version of XML loading from file
-pub async fn load_fingerprints_from_file_async<P: AsRef<Path>>(path: P) -> RecogResult<FingerprintDatabase> {
+pub async fn load_fingerprints_from_file_async<P: AsRef<Path>>(
+    path: P,
+) -> RecogResult<FingerprintDatabase> {
     let path = path.as_ref().to_path_buf();
     let xml_content: String = fs::read_to_string(&path).await?;
     load_fingerprints_from_xml_async(&xml_content).await
 }
 
 /// Async version of XML loading from string
-pub async fn load_fingerprints_from_xml_async(xml_content: &str) -> RecogResult<FingerprintDatabase> {
+pub async fn load_fingerprints_from_xml_async(
+    xml_content: &str,
+) -> RecogResult<FingerprintDatabase> {
     // For now, we use the synchronous parser since we don't have async XML parsing
     // In a production system, we might want to use a streaming XML parser
     let xml_content = xml_content.to_string();
-    let db: FingerprintDatabase = task::spawn_blocking(move || {
+    let db: RecogResult<FingerprintDatabase> = task::spawn_blocking(move || {
         let xml_fps: XmlFingerprints = quick_xml::de::from_str(&xml_content)
             .map_err(|e| RecogError::custom(format!("XML parsing error: {}", e)))?;
         let mut db = FingerprintDatabase::new();
@@ -36,9 +38,11 @@ pub async fn load_fingerprints_from_xml_async(xml_content: &str) -> RecogResult<
         }
 
         Ok(db)
-    }).await.map_err(|e| RecogError::custom(format!("Task join error: {}", e)))?;
+    })
+    .await
+    .map_err(|e| RecogError::custom(format!("Task join error: {}", e)))?;
 
-    Ok(db)
+    db
 }
 
 /// Async version of saving fingerprints to XML
@@ -49,23 +53,25 @@ pub async fn save_fingerprints_to_xml_async(_db: &FingerprintDatabase) -> RecogR
 }
 
 /// Async loader for multiple fingerprint files concurrently
-pub async fn load_multiple_databases_async<P: AsRef<Path>>(paths: &[P]) -> RecogResult<Vec<FingerprintDatabase>> {
+pub async fn load_multiple_databases_async<P: AsRef<Path>>(
+    paths: &[P],
+) -> RecogResult<Vec<FingerprintDatabase>> {
     let mut databases = Vec::new();
 
     // Process files concurrently
     let mut handles = Vec::new();
     for path in paths {
         let path = path.as_ref().to_path_buf();
-        let handle = tokio::spawn(async move {
-            load_fingerprints_from_file_async(path).await
-        });
+        let handle = tokio::spawn(async move { load_fingerprints_from_file_async(path).await });
         handles.push(handle);
     }
 
     // Wait for all to complete
     for handle in handles {
-        let db = handle.await.map_err(|e| RecogError::custom(format!("Task join error: {}", e)))?;
-        databases.push(db);
+        let db = handle
+            .await
+            .map_err(|e| RecogError::custom(format!("Task join error: {}", e)))?;
+        databases.push(db?);
     }
 
     Ok(databases)
@@ -83,53 +89,93 @@ impl StreamingXmlLoader {
     }
 
     /// Load fingerprints from a large XML file in chunks
-    pub async fn load_large_file_streaming<P: AsRef<Path>>(&self, path: P) -> RecogResult<FingerprintDatabase> {
-        let path = path.as_ref();
-        let mut file = fs::File::open(path).await?;
-        let mut buffer = Vec::new();
-        let mut db = FingerprintDatabase::new();
+    pub async fn load_large_file_streaming<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> RecogResult<FingerprintDatabase> {
+        let path = path.as_ref().to_path_buf();
 
-        // Read file in chunks
-        loop {
-            let mut chunk = vec![0; self.buffer_size];
-            let bytes_read = file.read(&mut chunk).await?;
+        let buffer_size = self.buffer_size;
+        let db = task::spawn_blocking(move || {
+            let file = std::fs::File::open(&path).map_err(RecogError::Io)?;
+            let reader = std::io::BufReader::with_capacity(buffer_size, file);
+            let mut xml_reader = quick_xml::Reader::from_reader(reader);
+            xml_reader.config_mut().trim_text(true);
 
-            if bytes_read == 0 {
-                break; // EOF
-            }
+            let mut db = FingerprintDatabase::new();
+            let mut buf = Vec::new();
 
-            buffer.extend_from_slice(&chunk[..bytes_read]);
+            loop {
+                match xml_reader.read_event_into(&mut buf) {
+                    Ok(quick_xml::events::Event::Start(ref e))
+                        if e.name().as_ref() == b"fingerprint" =>
+                    {
+                        // We found a fingerprint, reconstruct the XML for this element
+                        let mut fp_xml = String::new();
 
-            // Try to parse complete fingerprints from buffer
-            if let Ok((remaining, fingerprints)) = self.parse_buffer(&buffer) {
-                buffer = remaining;
+                        // Reconstruct start tag
+                        // Note: capturing attributes is tricky if we just have BytesStart.
+                        // We can use String::from_utf8_lossy on the slice?
+                        // Actually, since we want to deserialize, maybe we can just deserialize directly?
+                        // But quick-xml doesn't support deserializing from current position easily without consuming.
 
-                for fp in fingerprints {
-                    db.add_fingerprint(fp);
+                        // Valid strategy:
+                        // 1. Convert Start event back to text.
+                        // 2. Read content to end.
+                        // 3. Append End tag.
+                        // 4. Deserialize.
+
+                        // Constructing start tag from BytesStart
+                        fp_xml.push('<');
+                        fp_xml.push_str(&String::from_utf8_lossy(e.name().as_ref()));
+                        for attr in e.attributes() {
+                            let attr = attr.map_err(|e| RecogError::custom(e.to_string()))?;
+                            fp_xml.push(' ');
+                            fp_xml.push_str(&String::from_utf8_lossy(attr.key.as_ref()));
+                            fp_xml.push_str("=\"");
+                            fp_xml.push_str(&String::from_utf8_lossy(&attr.value)); // Value is Cow<[u8]>
+                            fp_xml.push('"');
+                        }
+                        fp_xml.push('>');
+
+                        // Read to end
+                        let mut content_buf = Vec::new();
+                        // read_to_end expects the END tag name.
+                        xml_reader
+                            .read_to_end_into(e.name(), &mut content_buf)
+                            .map_err(|e| RecogError::custom(e.to_string()))?;
+
+                        fp_xml.push_str(&String::from_utf8_lossy(&content_buf));
+
+                        // Append end tag
+                        fp_xml.push_str("</");
+                        fp_xml.push_str(&String::from_utf8_lossy(e.name().as_ref()));
+                        fp_xml.push('>');
+
+                        // Deserialize
+                        let xml_fp: XmlFingerprint =
+                            quick_xml::de::from_str(&fp_xml).map_err(|e| {
+                                RecogError::custom(format!(
+                                    "Failed to parse fingerprint fragment: {}",
+                                    e
+                                ))
+                            })?;
+
+                        let fingerprint = xml_fp.into_fingerprint()?;
+                        db.add_fingerprint(fingerprint);
+                    }
+                    Ok(quick_xml::events::Event::Eof) => break,
+                    Err(e) => return Err(RecogError::custom(format!("XML Trace Error: {}", e))),
+                    _ => {} // Ignore other events (like <fingerprints> container)
                 }
+                buf.clear();
             }
-        }
+            Ok(db)
+        })
+        .await
+        .map_err(|e| RecogError::custom(format!("Task join error: {}", e)))??;
 
         Ok(db)
-    }
-
-    /// Parse complete fingerprints from buffer, returning unparsed remainder
-    fn parse_buffer(&self, buffer: &[u8]) -> Result<(Vec<u8>, Vec<Fingerprint>), RecogError> {
-        let xml_str = std::str::from_utf8(buffer)
-            .map_err(|_| RecogError::custom("Invalid UTF-8 in XML buffer"))?;
-
-        // This is a simplified parser - in production, we'd use a proper streaming XML parser
-        // For now, we'll assume the buffer contains complete fingerprints
-        let xml_fps: XmlFingerprints = quick_xml::de::from_str(xml_str)?;
-
-        let mut fingerprints = Vec::new();
-        for xml_fp in xml_fps.fingerprints {
-            let fingerprint = xml_fp.into_fingerprint()?;
-            fingerprints.push(fingerprint);
-        }
-
-        // Return empty remainder for now - proper implementation would track parsing state
-        Ok((Vec::new(), fingerprints))
     }
 }
 
@@ -191,7 +237,7 @@ struct XmlParam {
 
 impl XmlExample {
     fn into_example(self) -> Result<Example, RecogError> {
-        let is_base64 = self.encoding.as_ref().map(|s| s.as_str()) == Some("base64");
+        let is_base64 = self.encoding.as_deref() == Some("base64");
 
         // Load content from file if filename is specified, otherwise use value
         let content = if let Some(filename) = self.filename {
@@ -201,7 +247,7 @@ impl XmlExample {
             if is_base64 {
                 // If base64 encoding is specified for external file,
                 // decode it first, then we'll re-encode it for storage
-                let decoded = general_purpose::STANDARD.decode(&content.trim())?;
+                let decoded = general_purpose::STANDARD.decode(content.trim())?;
                 general_purpose::STANDARD.encode(&decoded)
             } else {
                 content.trim().to_string()
@@ -210,7 +256,7 @@ impl XmlExample {
             value
         } else {
             return Err(RecogError::invalid_fingerprint_data(
-                "Example must have either value or filename attribute"
+                "Example must have either value or filename attribute",
             ));
         };
 
@@ -267,9 +313,8 @@ mod tests {
 
         let xml_content = r#"
             <fingerprints>
-                <fingerprint pattern="^Test/(\d+)$">
-                    <description>Test pattern</description>
-                    <example>Test/123</example>
+                <fingerprint pattern="^Test/(\d+)$" description="Test pattern">
+                    <example value="Test/123" />
                     <param pos="1" name="version"/>
                 </fingerprint>
             </fingerprints>
@@ -290,15 +335,17 @@ mod tests {
         let mut files = Vec::new();
         for i in 0..3 {
             let xml_file = temp_dir.path().join(format!("test{}.xml", i));
-            let xml_content = format!(r#"
+            let xml_content = format!(
+                r#"
                 <fingerprints>
-                    <fingerprint pattern="^Pattern{}/(.+)$">
-                        <description>Pattern {}</description>
-                        <example>Pattern{}: value{}</example>
+                    <fingerprint pattern="^Pattern{}/(.+)$" description="Pattern {}">
+                        <example value="Pattern{}: value{}" />
                         <param pos="1" name="value"/>
                     </fingerprint>
                 </fingerprints>
-            "#, i, i, i, i);
+            "#,
+                i, i, i, i
+            );
 
             tokio::fs::write(&xml_file, xml_content).await.unwrap();
             files.push(xml_file);
@@ -319,15 +366,19 @@ mod tests {
         let xml_file = temp_dir.path().join("large.xml");
 
         // Create a larger XML file
-        let mut xml_content = String::from(r#"<fingerprints matches="test" protocol="test" database_type="service">"#);
+        let mut xml_content = String::from(
+            r#"<fingerprints matches="test" protocol="test" database_type="service">"#,
+        );
         for i in 0..100 {
-            xml_content.push_str(&format!(r#"
-                <fingerprint pattern="^Pattern{}: (.+)$">
-                    <description>Pattern {}</description>
-                    <example>Pattern{}: value{}</example>
+            xml_content.push_str(&format!(
+                r#"
+                <fingerprint pattern="^Pattern{}: (.+)$" description="Pattern {}">
+                    <example value="Pattern{}: value{}" />
                     <param pos="1" name="value"/>
                 </fingerprint>
-            "#, i, i, i, i));
+            "#,
+                i, i, i, i
+            ));
         }
         xml_content.push_str("</fingerprints>");
 
@@ -336,8 +387,6 @@ mod tests {
         let loader = StreamingXmlLoader::new(1024);
         let db = loader.load_large_file_streaming(&xml_file).await.unwrap();
 
-        // Note: Current implementation is simplified and may not parse correctly
-        // In a full implementation, this would properly parse the streaming XML
-        assert!(db.fingerprints.len() >= 0);
+        assert_eq!(db.fingerprints.len(), 100);
     }
 }

@@ -3,7 +3,7 @@
 //! This module provides a plugin system similar to the Java implementation,
 //! allowing users to implement custom pattern matching engines beyond the default regex-based matcher.
 
-use crate::error::{RecogError, RecogResult};
+use crate::error::RecogResult;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -115,8 +115,11 @@ pub struct StringPatternMatcher {
 
 impl StringPatternMatcher {
     /// Create a new string pattern matcher
-    pub fn new(pattern: String, description: String) -> Self {
-        Self { pattern, description }
+    pub fn new(pattern: String, description: &str) -> Self {
+        Self {
+            pattern,
+            description: description.to_string(),
+        }
     }
 }
 
@@ -153,10 +156,10 @@ pub struct FuzzyPatternMatcher {
 
 impl FuzzyPatternMatcher {
     /// Create a new fuzzy pattern matcher
-    pub fn new(pattern: String, description: String, threshold: f32) -> Self {
+    pub fn new(pattern: String, description: &str, threshold: f32) -> Self {
         Self {
             pattern,
-            description,
+            description: description.to_string(),
             threshold: threshold.clamp(0.0, 1.0),
         }
     }
@@ -217,11 +220,11 @@ fn levenshtein_distance(s1: &str, s2: &str) -> usize {
     let mut matrix = vec![vec![0; len2 + 1]; len1 + 1];
 
     // Initialize first row and column
-    for i in 0..=len1 {
-        matrix[i][0] = i;
+    for (i, row) in matrix.iter_mut().enumerate().take(len1 + 1) {
+        row[0] = i;
     }
-    for j in 0..=len2 {
-        matrix[0][j] = j;
+    for (j, row) in matrix[0].iter_mut().enumerate().take(len2 + 1) {
+        *row = j;
     }
 
     // Fill the matrix
@@ -320,7 +323,13 @@ impl PluginFingerprint {
         params: Vec<crate::params::Param>,
     ) -> RecogResult<Self> {
         let regex_matcher = RegexPatternMatcher::new(pattern, description)?;
-        Ok(Self::new(id, description.to_string(), Box::new(regex_matcher), examples, params))
+        Ok(Self::new(
+            id,
+            description.to_string(),
+            Box::new(regex_matcher),
+            examples,
+            params,
+        ))
     }
 
     /// Test this fingerprint against input text
@@ -334,7 +343,10 @@ impl PluginFingerprint {
 
         for example in &self.examples {
             let text = if example.is_base64 {
-                let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &example.value)?;
+                let decoded = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &example.value,
+                )?;
                 String::from_utf8(decoded)?
             } else {
                 example.value.clone()
@@ -391,7 +403,7 @@ mod tests {
 
     #[test]
     fn test_regex_matcher() {
-        let matcher = RegexPatternMatcher::new(r"^Apache/(\d+\.\d+)", "Apache Server").unwrap();
+        let matcher = RegexPatternMatcher::new(r"^Apache/([\d.]+)", "Apache Server").unwrap();
         let result = matcher.matches("Apache/2.4.41").unwrap();
 
         assert!(result.matched);
@@ -405,7 +417,10 @@ mod tests {
         let result = matcher.matches("exact match").unwrap();
 
         assert!(result.matched);
-        assert_eq!(result.params.get("matched_string"), Some(&"exact match".to_string()));
+        assert_eq!(
+            result.params.get("matched_string"),
+            Some(&"exact match".to_string())
+        );
     }
 
     #[test]
@@ -434,7 +449,10 @@ mod tests {
         let regex_matcher = Box::new(RegexPatternMatcher::new(r"^test", "Test matcher").unwrap());
         registry.register("regex_test".to_string(), regex_matcher);
 
-        let string_matcher = Box::new(StringPatternMatcher::new("hello".to_string(), "String matcher"));
+        let string_matcher = Box::new(StringPatternMatcher::new(
+            "hello".to_string(),
+            "String matcher",
+        ));
         registry.register("string_test".to_string(), string_matcher);
 
         assert_eq!(registry.list_matchers().len(), 2);
@@ -450,19 +468,18 @@ mod tests {
 
     #[test]
     fn test_plugin_fingerprint() {
-        let mut examples = Vec::new();
-        examples.push(Example::new("Apache/2.4.41".to_string()));
+        let examples = vec![Example::new("Apache/2.4.41".to_string())];
 
-        let mut params = Vec::new();
-        params.push(crate::params::Param::new(1, "version".to_string()));
+        let params = vec![crate::params::Param::new(1, "version".to_string())];
 
         let fingerprint = PluginFingerprint::with_regex(
             "apache_server".to_string(),
-            r"^Apache/(\d+\.\d+)",
+            r"^Apache/([\d.]+)",
             "Apache HTTP Server",
             examples,
             params,
-        ).unwrap();
+        )
+        .unwrap();
 
         assert_eq!(fingerprint.id, "apache_server");
         assert_eq!(fingerprint.description, "Apache HTTP Server");
@@ -481,8 +498,8 @@ mod tests {
     #[test]
     fn test_levenshtein_distance() {
         assert_eq!(calculate_similarity("test", "test"), 1.0);
-        assert_eq!(calculate_similarity("test", "tset"), 0.75); // 1 character different
-        assert_eq!(calculate_similarity("test", "testing"), 0.8); // 3 characters different, longer string
+        assert_eq!(calculate_similarity("test", "tset"), 0.5); // 2 characters different (subs) -> 2/4 = 0.5
+        assert_eq!(calculate_similarity("test", "tests"), 0.8); // 1 char diff, len 5 -> 1 - 1/5 = 0.8
         assert_eq!(calculate_similarity("", ""), 1.0);
         assert_eq!(calculate_similarity("test", ""), 0.0);
     }
